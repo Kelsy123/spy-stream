@@ -25,6 +25,8 @@ DISCORD_ZERO_WEBHOOK_URL = os.environ["DISCORD_ZERO_WEBHOOK_URL"]  # Separate ch
 DISCORD_ANCHOR_WEBHOOK_URL = os.environ.get("DISCORD_ANCHOR_WEBHOOK_URL", "")  # High-priority anchor formation alerts
 DISCORD_VELOCITY_SPIKE_WEBHOOK_URL = os.environ.get("DISCORD_VELOCITY_SPIKE_WEBHOOK_URL", "")  # Dedicated velocity spike channel (9:25 AM – 4:15 PM ET only)
 DISCORD_PHANTOM_WEBHOOK_URL = os.environ.get("DISCORD_PHANTOM_WEBHOOK_URL", "")  # Dedicated phantom print channel (duplicate of main)
+DISCORD_PHANTOMSPOT_WEBHOOK_URL = os.environ.get("DISCORD_PHANTOMSPOT_WEBHOOK_URL", "")  # Public PhantomSpot Discord server
+PHANTOMSPOT_ALERTS_ENABLED = os.environ.get("PHANTOMSPOT_ALERTS_ENABLED", "false").strip().lower() == "true"  # Toggle for public alerts
 TRADIER_API_KEY = os.environ["TRADIER_API_KEY"]
 
 # Manual previous day range override (set in Railway environment variables)
@@ -194,6 +196,12 @@ async def send_discord_phantom(msg: str):
     if not DISCORD_PHANTOM_WEBHOOK_URL:
         return
     await _send_with_retry(DISCORD_PHANTOM_WEBHOOK_URL, msg, "Discord-phantom")
+
+async def send_discord_phantomspot(msg: str):
+    """Send to the public PhantomSpot Discord server. Controlled by PHANTOMSPOT_ALERTS_ENABLED toggle."""
+    if not PHANTOMSPOT_ALERTS_ENABLED or not DISCORD_PHANTOMSPOT_WEBHOOK_URL:
+        return
+    await _send_with_retry(DISCORD_PHANTOMSPOT_WEBHOOK_URL, msg, "Discord-phantomspot")
 
 # ======================================================
 # ANCHOR DETECTOR
@@ -1429,6 +1437,18 @@ ALL PHANTOM PRINTS (Chronological Order)
 
             asyncio.create_task(send_discord(msg))
             asyncio.create_task(send_discord_phantom(msg))  # duplicate to phantom channel
+            # Public PhantomSpot Discord — simplified message
+            if count == 1:
+                ps_msg = (
+                    f"A new $SPY PhantomSpot has recorded... @PSA\n"
+                    f"Price: ${batch[0]['price']} | Size: {batch[0]['size']}"
+                )
+            else:
+                ps_msg = (
+                    f"A new $SPY PhantomSpot has recorded... @PSA\n"
+                    f"Price: ${lo:.2f}–${hi:.2f} | Size: {sum(p['size'] for p in batch):,} ({count} prints)"
+                )
+            asyncio.create_task(send_discord_phantomspot(ps_msg))
 
         except asyncio.CancelledError:
             pass  # Normal — new phantom restarted the timer
@@ -2907,6 +2927,11 @@ async def run(shared=None):
                             )
                             asyncio.create_task(send_discord(qct_phantom_msg))
                             asyncio.create_task(send_discord_phantom(qct_phantom_msg))  # duplicate to phantom channel
+                            ps_qct_msg = (
+                                f"A new $SPY QCT PhantomSpot has recorded... @PSA\n"
+                                f"Price: ${price} | Size: {size:,}"
+                            )
+                            asyncio.create_task(send_discord_phantomspot(ps_qct_msg))  # public PhantomSpot Discord
 
                             # Log to phantom tracker so it appears in EOD summary and CSV.
                             # Skip during the 4:00–4:05 AM overnight carryover flush window.
@@ -2968,6 +2993,11 @@ async def run(shared=None):
                             )
                             asyncio.create_task(send_discord(orqct_phantom_msg))
                             asyncio.create_task(send_discord_phantom(orqct_phantom_msg))  # duplicate to phantom channel
+                            ps_orqct_msg = (
+                                f"A new $SPY Option-Related QCT PhantomSpot has recorded... @PSA\n"
+                                f"Price: ${price} | Size: {size:,}"
+                            )
+                            asyncio.create_task(send_discord_phantomspot(ps_orqct_msg))  # public PhantomSpot Discord
 
                             # Log to phantom tracker so it appears in EOD summary and CSV.
                             # Skip during the 4:00–4:05 AM overnight carryover flush window.
