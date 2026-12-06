@@ -5,6 +5,9 @@ import requests
 import websockets
 import asyncpg
 import aiohttp
+from aiohttp import web
+import hmac
+import html as html_lib
 from datetime import datetime, date, timedelta, time
 from zoneinfo import ZoneInfo
 from collections import deque, defaultdict
@@ -29,8 +32,44 @@ DISCORD_PHANTOMSPOT_WEBHOOK_URL = os.environ.get("DISCORD_PHANTOMSPOT_WEBHOOK_UR
 PHANTOMSPOT_ALERTS_ENABLED = os.environ.get("PHANTOMSPOT_ALERTS_ENABLED", "false").strip().lower() == "true"  # Toggle for public alerts
 TRADIER_API_KEY = os.environ["TRADIER_API_KEY"]
 
-# Manual previous day range override (set in Railway environment variables)
-# Set MANUAL_PREV_LOW and MANUAL_PREV_HIGH to numbers, or leave unset/empty to use API
+# ======================================================
+# OVERNIGHT SESSION (NYSE Arca / Nasdaq 23x5, live Sun Dec 6 2026)
+#   Overnight 9 PM–4 AM (Sun–Thu nights) | Early 4–9:30 AM | Core 9:30 AM–4 PM
+#   Late 4–8 PM | Closed 8–9 PM
+#   A trade at/after 9 PM belongs to the NEXT trading day's trade date.
+# ======================================================
+# false = overnight phantoms go to private channels only (main + phantom).
+# true  = overnight phantoms ALSO go to the public PhantomSpot channel like daytime ones
+#         (still subject to PHANTOMSPOT_ALERTS_ENABLED).
+OVERNIGHT_PHANTOMS_PUBLIC = os.environ.get("OVERNIGHT_PHANTOMS_PUBLIC", "false").strip().lower() == "true"
+
+# 4:00–4:05 AM "overnight carryover" filter. Built for the old world where overnight ATS
+# prints were dumped onto the tape at 4 AM. With a live overnight tape this may hide real
+# phantoms — set to false once you've confirmed the 4 AM dump no longer happens.
+OVERNIGHT_CARRYOVER_FILTER = os.environ.get("OVERNIGHT_CARRYOVER_FILTER", "true").strip().lower() == "true"
+
+# Range override web page (no redeploy needed). Page lives at https://<railway-domain>/range?key=<token>
+# Leave RANGE_OVERRIDE_TOKEN unset to disable the page. Use a long random string.
+RANGE_OVERRIDE_TOKEN = os.environ.get("RANGE_OVERRIDE_TOKEN", "").strip()
+HTTP_PORT = int(os.environ.get("PORT", "8080"))  # Railway injects PORT
+
+# Nightly range handoff
+RANGE_PROPOSE_TIME = time(20, 20)   # 8:20 PM — bot computes + posts the session's high/low
+RANGE_LOCK_TIME = time(21, 0)       # 9:00 PM — range goes live for the overnight open
+RANGE_DISAGREE_WARN = 0.10          # flag if Massive vs bot-tracked range differ by more than this
+
+# Manual range override via env vars (still supported).
+# MANUAL_PREV_LOW / MANUAL_PREV_HIGH = the session's swing low/high
+# MANUAL_RANGE_DATE = the trade date of the session those numbers came from (YYYY-MM-DD).
+# Values without MANUAL_RANGE_DATE are IGNORED so a stale value can't silently apply on later days.
+# A value set on the /range web page wins over the env vars for the same date.
+MANUAL_RANGE_DATE = None
+if os.environ.get("MANUAL_RANGE_DATE", "").strip():
+    try:
+        MANUAL_RANGE_DATE = date.fromisoformat(os.environ["MANUAL_RANGE_DATE"].strip())
+    except ValueError:
+        print("⚠️ Invalid MANUAL_RANGE_DATE (use YYYY-MM-DD), ignoring", flush=True)
+
 MANUAL_PREV_LOW = None
 MANUAL_PREV_HIGH = None
 
@@ -125,27 +164,133 @@ def ts_str():
 
 async def _weekend_sleep():
     """
-    If it's currently Saturday or Sunday ET, sleep until Monday 00:00:00 ET.
-    Returns immediately on weekdays. Call before any websocket reconnect attempt.
+    If it's Saturday, or Sunday before 8:55 PM ET, sleep until Sunday 8:55 PM ET —
+    five minutes before the Sunday 9 PM overnight open that starts the trading week.
+    Returns immediately otherwise. Call before any websocket reconnect attempt.
     """
     now = datetime.now(ET)
     wd = now.weekday()  # 5=Saturday, 6=Sunday
-    if wd not in (5, 6):
-        return  # weekday — nothing to do
+    wake_time = time(20, 55)
+    if wd == 5:
+        wake_date = now.date() + timedelta(days=1)
+    elif wd == 6 and now.time() < wake_time:
+        wake_date = now.date()
+    else:
+        return  # weekday, or Sunday evening — stay connected
 
-    # Calculate seconds until Monday midnight ET
-    days_until_monday = 7 - wd  # Sat→2, Sun→1
-    monday_midnight = datetime.combine(
-        now.date() + timedelta(days=days_until_monday), time(0, 0, 0)
-    ).replace(tzinfo=ET)
-    sleep_sec = (monday_midnight - now).total_seconds()
+    wake = datetime.combine(wake_date, wake_time, tzinfo=ET)
+    sleep_sec = (wake - now).total_seconds()
     print(
         f"💤 Weekend detected ({now.strftime('%A %H:%M ET')}) — "
-        f"sleeping {sleep_sec/3600:.1f}h until Monday 00:00 ET",
+        f"sleeping {sleep_sec/3600:.1f}h until Sunday 8:55 PM ET (overnight opens 9 PM)",
         flush=True
     )
     await asyncio.sleep(sleep_sec)
-    print("⏰ Monday arrived — resuming websocket connection", flush=True)
+    print("⏰ Sunday evening — resuming websocket connection for the overnight open", flush=True)
+
+# ======================================================
+# TRADE DATE / SESSION CLOCK (23x5)
+# Everything date-related in the bot runs on TRADE DATE, which rolls at 9 PM ET:
+#   Mon 9:15 PM trade -> Tuesday's trade date
+#   Tue 1:00 AM trade -> Tuesday's trade date
+#   Sun 9:00 PM trade -> Monday's trade date
+#   Thu 9:00 PM trade -> Friday's trade date (or the next trading day if Friday is a holiday)
+# ======================================================
+OVERNIGHT_START = time(21, 0)
+EARLY_START = time(4, 0)
+CORE_START = time(9, 30)
+LATE_START = time(16, 0)
+LATE_END = time(20, 0)
+
+# Fallback NYSE full-day closures — merged with Massive's /marketstatus/upcoming each day.
+# Early-close days (e.g. Christmas Eve) are still trading days, so they're not listed.
+_FALLBACK_HOLIDAYS = {
+    date(2026, 12, 25), date(2027, 1, 1), date(2027, 1, 18), date(2027, 2, 15),
+    date(2027, 3, 26), date(2027, 5, 31), date(2027, 6, 18), date(2027, 7, 5),
+    date(2027, 9, 6), date(2027, 11, 25), date(2027, 12, 24),
+}
+_market_holidays: set = set(_FALLBACK_HOLIDAYS)
+
+def is_trading_day(d: date) -> bool:
+    return d.weekday() < 5 and d not in _market_holidays
+
+def next_trading_day(d: date) -> date:
+    d = d + timedelta(days=1)
+    while not is_trading_day(d):
+        d += timedelta(days=1)
+    return d
+
+def prev_trading_day(d: date) -> date:
+    d = d - timedelta(days=1)
+    while not is_trading_day(d):
+        d -= timedelta(days=1)
+    return d
+
+def trade_date_for(dt: datetime) -> date:
+    """Trade date a timestamp belongs to. At/after 9 PM ET -> next trading day."""
+    dt = dt.astimezone(ET)
+    if dt.time() >= OVERNIGHT_START:
+        return next_trading_day(dt.date())
+    return dt.date()
+
+def session_for(t: time) -> str:
+    """'overnight' | 'early' | 'core' | 'late' | 'closed' for an ET clock time."""
+    if t >= OVERNIGHT_START or t < EARLY_START:
+        return "overnight"
+    if t < CORE_START:
+        return "early"
+    if t < LATE_START:
+        return "core"
+    if t < LATE_END:
+        return "late"
+    return "closed"
+
+def session_window(session_date: date) -> tuple[datetime, datetime]:
+    """Full trade-date window: 9 PM the evening before -> 8 PM on the date."""
+    start = datetime.combine(session_date - timedelta(days=1), OVERNIGHT_START, tzinfo=ET)
+    end = datetime.combine(session_date, LATE_END, tzinfo=ET)
+    return start, end
+
+def last_completed_session(now: datetime | None = None) -> date:
+    """
+    The session whose high/low you'd be setting right now:
+      - during the 8–9 PM closure on a trading day: the session that just ended (today)
+      - any other time: the session whose range is currently live as the 'previous range'
+    """
+    now = (now or datetime.now(ET)).astimezone(ET)
+    if LATE_END <= now.time() < OVERNIGHT_START and is_trading_day(now.date()):
+        return now.date()
+    return prev_trading_day(trade_date_for(now))
+
+def current_trade_date_str() -> str:
+    return trade_date_for(datetime.now(ET)).strftime('%Y-%m-%d')
+
+async def refresh_market_holidays():
+    """Merge Massive's upcoming full-day closures into _market_holidays. Fallback list always kept."""
+    try:
+        url = "https://api.massive.com/v1/marketstatus/upcoming"
+        headers = {"Authorization": f"Bearer {MASSIVE_API_KEY}"}
+        loop = asyncio.get_event_loop()
+        r = await loop.run_in_executor(None, lambda: requests.get(url, headers=headers, timeout=10))
+        if r.status_code != 200:
+            print(f"⚠️ Holiday refresh: API returned {r.status_code} — using fallback list", flush=True)
+            return
+        data = r.json()
+        entries = data if isinstance(data, list) else data.get("results", data.get("data", []))
+        found = set()
+        for entry in entries or []:
+            status = str(entry.get("status", "")).lower()
+            exch = str(entry.get("exchange", "")).upper()
+            if status != "closed" or (exch and exch not in ("NYSE", "NASDAQ")):
+                continue
+            try:
+                found.add(date.fromisoformat(str(entry.get("date", ""))[:10]))
+            except ValueError:
+                continue
+        _market_holidays.update(found)
+        print(f"📅 Market holidays loaded: {sorted(d.isoformat() for d in _market_holidays if d >= datetime.now(ET).date())[:6]}", flush=True)
+    except Exception as e:
+        print(f"⚠️ Holiday refresh error: {e} — using fallback list", flush=True)
 
 # ======================================================
 # DISCORD ALERTS
@@ -196,6 +341,10 @@ async def send_discord_phantom(msg: str):
     if not DISCORD_PHANTOM_WEBHOOK_URL:
         return
     await _send_with_retry(DISCORD_PHANTOM_WEBHOOK_URL, msg, "Discord-phantom")
+
+def public_ok(session: str | None) -> bool:
+    """Whether a phantom from this session may go to the public PhantomSpot channel."""
+    return session != "overnight" or OVERNIGHT_PHANTOMS_PUBLIC
 
 async def send_discord_phantomspot(msg: str):
     """Send to the public PhantomSpot Discord server. Controlled by PHANTOMSPOT_ALERTS_ENABLED toggle."""
@@ -437,8 +586,8 @@ class ZeroSizeTradeLogger:
         print(f"📊 Zero-size logger initialized. Logs: {self.log_dir}", flush=True)
     
     def get_today_str(self):
-        """Get current date string - always fresh"""
-        return datetime.now(ET).strftime('%Y-%m-%d')
+        """Current TRADE date string — 9 PM–midnight prints go in the next day's files"""
+        return current_trade_date_str()  # trade date (rolls at 9 PM ET), not calendar date
     
     def get_csv_file(self):
         """Get CSV file path for current date"""
@@ -784,8 +933,8 @@ class DarkPoolTracker:
         print(f"🟣 Dark pool tracker initialized. Threshold: {size_threshold:,} shares", flush=True)
     
     def get_today_str(self):
-        """Get current date string - always fresh"""
-        return datetime.now(ET).strftime('%Y-%m-%d')
+        """Current TRADE date string — 9 PM–midnight prints go in the next day's files"""
+        return current_trade_date_str()  # trade date (rolls at 9 PM ET), not calendar date
     
     def get_csv_file(self):
         """Get CSV file path for current date"""
@@ -1206,8 +1355,8 @@ class PhantomPrintTracker:
         print(f"👻 Phantom print tracker initialized.", flush=True)
     
     def get_today_str(self):
-        """Get current date string - always fresh"""
-        return datetime.now(ET).strftime('%Y-%m-%d')
+        """Current TRADE date string — 9 PM–midnight prints go in the next day's files"""
+        return current_trade_date_str()  # trade date (rolls at 9 PM ET), not calendar date
     
     def get_csv_file(self):
         """Get CSV file path for current date"""
@@ -1230,10 +1379,11 @@ class PhantomPrintTracker:
                     'SIP_Timestamp',
                     'TRF_Timestamp',
                     'TRF_ID',
-                    'Distance_From_Range'
+                    'Distance_From_Range',
+                    'Session'
                 ])
     
-    def log_phantom_print(self, trade_data, distance_from_range):
+    def log_phantom_print(self, trade_data, distance_from_range, session=None):
         """
         Log a phantom print
         
@@ -1259,7 +1409,8 @@ class PhantomPrintTracker:
             'sip_timestamp': trade_data.get('sip_timestamp'),
             'trf_timestamp': trade_data.get('trf_timestamp'),
             'trf_id': trade_data.get('trf_id'),
-            'distance': distance_from_range
+            'distance': distance_from_range,
+            'session': session or session_for(timestamp_dt.time())
         }
         
         # Add to in-memory list
@@ -1288,7 +1439,8 @@ class PhantomPrintTracker:
                 record['sip_timestamp'],
                 record['trf_timestamp'],
                 record['trf_id'],
-                record['distance']
+                record['distance'],
+                record.get('session', '')
             ])
     
     def get_daily_summary(self):
@@ -1406,11 +1558,12 @@ ALL PHANTOM PRINTS (Chronological Order)
             first_time = batch[0]['time_est']
             last_time  = batch[-1]['time_est']
             now_str    = datetime.now(ET).strftime("%H:%M:%S ET")
+            overnight_tag = " 🌙 Overnight" if any(p.get('session') == 'overnight' for p in batch) else ""
 
             if count == 1:
                 p = batch[0]
                 msg = (
-                    f"🚨 **{SYMBOL} Phantom Print Detected** ({now_str})\n"
+                    f"🚨 **{SYMBOL} Phantom Print Detected**{overnight_tag} ({now_str})\n"
                     f"Price: **${p['price']}**  |  Size: {p['size']}  |  Exch: {p['exchange']}\n"
                     f"Conditions: {conds_str}\n"
                     f"Distance from range: **${p['distance']:.2f}**\n"
@@ -1428,7 +1581,7 @@ ALL PHANTOM PRINTS (Chronological Order)
                 detail = '\n'.join(lines)
 
                 msg = (
-                    f"🚨🚨 **{SYMBOL} Phantom Burst — {count} prints** ({now_str})\n"
+                    f"🚨🚨 **{SYMBOL} Phantom Burst — {count} prints**{overnight_tag} ({now_str})\n"
                     f"Price range: **${lo:.2f} – ${hi:.2f}**  |  Max dist: **${max_dist:.2f}**\n"
                     f"Exchanges: {exch_str}  |  Conditions: {conds_str}\n"
                     f"Window: {first_time} – {last_time}\n"
@@ -1437,18 +1590,24 @@ ALL PHANTOM PRINTS (Chronological Order)
 
             asyncio.create_task(send_discord(msg))
             asyncio.create_task(send_discord_phantom(msg))  # duplicate to phantom channel
-            # Public PhantomSpot Discord — simplified message
-            if count == 1:
-                ps_msg = (
-                    f"A new $SPY PhantomSpot has recorded... @PSA\n"
-                    f"Price: ${batch[0]['price']} | Size: {batch[0]['size']}"
-                )
-            else:
-                ps_msg = (
-                    f"A new $SPY PhantomSpot has recorded... @PSA\n"
-                    f"Price: ${lo:.2f}–${hi:.2f} | Size: {sum(p['size'] for p in batch):,} ({count} prints)"
-                )
-            asyncio.create_task(send_discord_phantomspot(ps_msg))
+            # Public PhantomSpot Discord — simplified message.
+            # Overnight phantoms only go public when OVERNIGHT_PHANTOMS_PUBLIC=true.
+            public_batch = [p for p in batch if public_ok(p.get('session'))]
+            if public_batch:
+                pc = len(public_batch)
+                if pc == 1:
+                    ps_msg = (
+                        f"A new $SPY PhantomSpot has recorded... @PSA\n"
+                        f"Price: ${public_batch[0]['price']} | Size: {public_batch[0]['size']}"
+                    )
+                else:
+                    plo = min(p['price'] for p in public_batch)
+                    phi = max(p['price'] for p in public_batch)
+                    ps_msg = (
+                        f"A new $SPY PhantomSpot has recorded... @PSA\n"
+                        f"Price: ${plo:.2f}–${phi:.2f} | Size: {sum(p['size'] for p in public_batch):,} ({pc} prints)"
+                    )
+                asyncio.create_task(send_discord_phantomspot(ps_msg))
 
         except asyncio.CancelledError:
             pass  # Normal — new phantom restarted the timer
@@ -1740,114 +1899,54 @@ def detect_acceleration_divergence(windows):
     return False, None
 
 # ======================================================
-# FETCH PREVIOUS DAY RANGE FROM TRADIER (PRIMARY)
+# SESSION RANGE FALLBACKS (used only if the Massive minute-bar range fails)
 # ======================================================
-def fetch_prev_day_range_tradier(symbol, tradier_api_key):
+def fetch_session_range_tradier(symbol, tradier_api_key, session_date: date):
     """
-    Fetch the most recent complete trading day (skips weekends/holidays)
+    Tradier daily bar for one date. NOTE: Tradier daily bars are CORE HOURS ONLY,
+    so this is a fallback — it will miss overnight/early/late extremes.
     """
-    print("📅 Fetching previous day range from Tradier (primary)...", flush=True)
-    
-    # Try last 7 days to skip weekends/holidays
-    for days_back in range(1, 8):
-        target_date = date.today() - timedelta(days=days_back)
-        
-        url = "https://api.tradier.com/v1/markets/history"
-        params = {
-            "symbol": symbol,
-            "start": target_date.strftime("%Y-%m-%d"),
-            "end": target_date.strftime("%Y-%m-%d"),
-            "interval": "daily"
-        }
-        headers = {
-            "Authorization": f"Bearer {tradier_api_key}",
-            "Accept": "application/json"
-        }
-        
-        try:
-            r = requests.get(url, params=params, headers=headers, timeout=10)
-            
-            if r.status_code != 200:
-                print(f"⚠️ Tradier returned {r.status_code} for {target_date}", flush=True)
-                continue
-            
-            data = r.json()
-            
-            # Handle Tradier's response format
-            history = data.get("history")
-            if not history:
-                continue
-            
-            day_data = history.get("day")
-            if not day_data:
-                continue
-            
-            # day_data can be a dict (single day) or list (multiple days)
-            if isinstance(day_data, dict):
-                day = day_data
-            elif isinstance(day_data, list) and len(day_data) > 0:
-                day = day_data[0]
-            else:
-                continue
-            
-            low = float(day["low"])
-            high = float(day["high"])
-            date_str = day.get("date", target_date.strftime("%Y-%m-%d"))
-            
-            print(f"✅ Previous day range from Tradier ({date_str}): low={low} high={high}", flush=True)
-            return low, high
-            
-        except Exception as e:
-            print(f"⚠️ Tradier fetch error for {target_date}: {e}", flush=True)
-            continue
-    
-    # If all attempts fail, return None
-    print("❌ Tradier failed after 7 attempts", flush=True)
-    return None, None
-
-
-# ======================================================
-# FETCH PREVIOUS DAY RANGE FROM MASSIVE (BACKUP)
-# ======================================================
-def fetch_prev_day_range_massive(symbol, massive_api_key):
-    """
-    Backup method using Massive's REST API for daily aggregates
-    """
-    print("📅 Fetching previous day range from Massive (backup)...", flush=True)
-    
+    print(f"📅 Fallback: Tradier daily bar for {session_date} (core hours only)...", flush=True)
     try:
-        end_date = date.today()
-        start_date = end_date - timedelta(days=5)
-        
-        url = f"https://api.massive.com/v1/stocks/aggregates/{symbol}/range/1/day/{start_date.isoformat()}/{end_date.isoformat()}"
-        headers = {"Authorization": f"Bearer {massive_api_key}"}
-        
-        r = requests.get(url, headers=headers, timeout=10)
-        
+        r = requests.get(
+            "https://api.tradier.com/v1/markets/history",
+            params={"symbol": symbol, "start": session_date.isoformat(),
+                    "end": session_date.isoformat(), "interval": "daily"},
+            headers={"Authorization": f"Bearer {tradier_api_key}", "Accept": "application/json"},
+            timeout=10,
+        )
         if r.status_code != 200:
-            print(f"⚠️ Massive API returned {r.status_code}", flush=True)
+            print(f"⚠️ Tradier returned {r.status_code} for {session_date}", flush=True)
             return None, None
-        
-        data = r.json()
-        results = data.get("results", [])
-        
-        # Get the second-to-last day (most recent complete day)
-        if len(results) >= 2:
-            prev_day = results[-2]
-            low = float(prev_day["l"])
-            high = float(prev_day["h"])
-            timestamp = prev_day["t"]
-            date_str = datetime.fromtimestamp(timestamp / 1000).strftime("%Y-%m-%d")
-            
-            print(f"✅ Previous day range from Massive ({date_str}): low={low} high={high}", flush=True)
-            return low, high
-        
-        print("❌ Massive API returned insufficient data", flush=True)
-        return None, None
-        
+        day_data = (r.json().get("history") or {}).get("day")
+        if isinstance(day_data, list):
+            day_data = day_data[0] if day_data else None
+        if not day_data:
+            return None, None
+        return float(day_data["low"]), float(day_data["high"])
     except Exception as e:
-        print(f"❌ Massive API error: {e}", flush=True)
+        print(f"⚠️ Tradier fetch error for {session_date}: {e}", flush=True)
         return None, None
+
+
+def fetch_session_range_massive_daily(symbol, massive_api_key, session_date: date):
+    """Massive daily bar for one date — second fallback."""
+    print(f"📅 Fallback: Massive daily bar for {session_date}...", flush=True)
+    try:
+        d = session_date.isoformat()
+        url = f"https://api.massive.com/v1/stocks/aggregates/{symbol}/range/1/day/{d}/{d}"
+        r = requests.get(url, headers={"Authorization": f"Bearer {massive_api_key}"}, timeout=10)
+        if r.status_code != 200:
+            print(f"⚠️ Massive daily returned {r.status_code}", flush=True)
+            return None, None
+        results = r.json().get("results", [])
+        if not results:
+            return None, None
+        return float(results[-1]["l"]), float(results[-1]["h"])
+    except Exception as e:
+        print(f"⚠️ Massive daily error: {e}", flush=True)
+        return None, None
+
 
 # ======================================================
 # POSTGRES INIT
@@ -1983,16 +2082,15 @@ class QCTTracker:
         self.qct_volume = 0
         self.total_trades = 0
         self.qct_trades = 0
-        self.session_date = datetime.now(ET).date()
+        self.session_date = trade_date_for(datetime.now(ET))
         print("✅ QCT tracker ENABLED — monitoring conditions [53, 52, 41]", flush=True)
 
-    def record_trade(self, size: int, conds: list):
-        """Call this for every trade event."""
-        # Reset if date rolled over
-        today = datetime.now(ET).date()
-        if today != self.session_date:
+    def record_trade(self, size: int, conds: list, trade_date: date | None = None):
+        """Call this for every trade event. Resets when the TRADE date rolls (9 PM ET)."""
+        td = trade_date or trade_date_for(datetime.now(ET))
+        if td > self.session_date:
             self.reset()
-            self.session_date = today
+            self.session_date = td
 
         self.total_volume += size
         self.total_trades += 1
@@ -2198,45 +2296,364 @@ async def fetch_official_open_close(symbol: str, api_key: str) -> dict | None:
         return None
 
 
-async def fetch_today_range(symbol: str, api_key: str) -> tuple[float, float] | tuple[None, None]:
+async def fetch_session_range(symbol: str, api_key: str, session_date: date,
+                              until: datetime | None = None) -> tuple[float, float] | tuple[None, None]:
     """
-    Fetch today's official low/high from Massive's daily aggregate endpoint.
-    Used every 5 minutes to correct today_low/today_high against server-validated data,
-    ensuring phantom prints that slip through trade-by-trade detection can't permanently
-    contaminate the range.
-    Returns (low, high) floats, or (None, None) if unavailable (pre-market, no data yet).
+    High/low for a full TRADE DATE (9 PM the evening before -> 8 PM), built from Massive
+    1-minute bars so it doesn't depend on how Massive dates 9 PM–midnight trades in its
+    daily bar. Used for: startup seed, the 5-minute range poll, and the 8:20 PM handoff.
+    Returns (low, high), or (None, None) if no bars yet.
     """
     try:
-        today = datetime.now(ET).date()
-        url = f"https://api.massive.com/v1/stocks/aggregates/{symbol}/range/1/day/{today.isoformat()}/{today.isoformat()}"
+        start, end = session_window(session_date)
+        stop = min(until or end, end, datetime.now(ET))
+        if stop <= start:
+            return None, None
+        start_ms = int(start.timestamp() * 1000)
+        stop_ms = int(stop.timestamp() * 1000)
+        url = f"https://api.massive.com/v1/stocks/aggregates/{symbol}/range/1/minute/{start_ms}/{stop_ms}"
         headers = {"Authorization": f"Bearer {api_key}"}
+        params = {"adjusted": "true", "sort": "asc", "limit": 50000}
 
         loop = asyncio.get_event_loop()
         response = await loop.run_in_executor(
-            None,
-            lambda: requests.get(url, headers=headers, timeout=10)
+            None, lambda: requests.get(url, headers=headers, params=params, timeout=15)
         )
-
         if response.status_code != 200:
-            # 404 is normal pre-market or on non-trading days — don't warn
             if response.status_code != 404:
-                print(f"⚠️ fetch_today_range: API returned {response.status_code}", flush=True)
+                print(f"⚠️ fetch_session_range: API returned {response.status_code}: {response.text[:120]}", flush=True)
             return None, None
 
-        data = response.json()
-        results = data.get("results", [])
+        results = response.json().get("results", []) or []
         if not results:
             return None, None
-
-        today_data = results[-1]
-        low  = float(today_data["l"])
-        high = float(today_data["h"])
-        print(f"📊 Today's range from Massive API: low={low} high={high}", flush=True)
+        low = min(float(b["l"]) for b in results)
+        high = max(float(b["h"]) for b in results)
+        print(f"📊 Session range {session_date} from Massive minute bars ({len(results)} bars): low={low} high={high}", flush=True)
         return low, high
-
     except Exception as e:
-        print(f"⚠️ fetch_today_range error: {e}", flush=True)
+        print(f"⚠️ fetch_session_range error: {e}", flush=True)
         return None, None
+
+
+# ======================================================
+# SESSION RANGE MANAGER
+# Owns the "previous range" used by phantom detection. One row per session (trade date)
+# in Postgres table session_ranges, so restarts reload the right range.
+#   8:20 PM  propose(): compute the session's 9 PM–8 PM high/low, post to Discord
+#   8:21–8:59 override on the /range web page (or env vars)
+#   9:00 PM  lock(): confirm what goes live for the overnight open
+# ======================================================
+class SessionRangeManager:
+    MANUAL_SOURCES = ("manual", "manual_env")
+
+    def __init__(self):
+        self.pool = None
+        self._cache: dict[date, dict] = {}      # in-memory mirror (also the fallback if Postgres is down)
+        self.values: dict[date, tuple] = {}     # session_date -> (low, high); main loop watches this
+        self.active_session: date | None = None # session whose range is live as "previous range"
+
+    async def init(self):
+        try:
+            self.pool = await asyncpg.create_pool(POSTGRES_URL, min_size=1, max_size=2)
+            async with self.pool.acquire() as c:
+                await c.execute("""
+                CREATE TABLE IF NOT EXISTS session_ranges (
+                    session_date DATE PRIMARY KEY,
+                    low DOUBLE PRECISION,
+                    high DOUBLE PRECISION,
+                    source TEXT,
+                    auto_low DOUBLE PRECISION,
+                    auto_high DOUBLE PRECISION,
+                    tracked_low DOUBLE PRECISION,
+                    tracked_high DOUBLE PRECISION,
+                    proposed_at TIMESTAMPTZ,
+                    locked BOOLEAN DEFAULT FALSE,
+                    updated_at TIMESTAMPTZ DEFAULT NOW()
+                );
+                """)
+            print("🗄️ session_ranges table ready.", flush=True)
+        except Exception as e:
+            print(f"⚠️ SessionRangeManager: Postgres unavailable ({e}) — using memory only", flush=True)
+            self.pool = None
+
+    async def get(self, session_date: date) -> dict | None:
+        if self.pool:
+            try:
+                async with self.pool.acquire() as c:
+                    row = await c.fetchrow("SELECT * FROM session_ranges WHERE session_date=$1", session_date)
+                if row:
+                    self._cache[session_date] = dict(row)
+                    return dict(row)
+            except Exception as e:
+                print(f"⚠️ session_ranges read failed: {e}", flush=True)
+        return self._cache.get(session_date)
+
+    async def upsert(self, session_date: date, **fields):
+        row = dict(self._cache.get(session_date) or {})
+        row.update(fields)
+        row["session_date"] = session_date
+        self._cache[session_date] = row
+        if row.get("low") is not None and row.get("high") is not None:
+            self.values[session_date] = (row["low"], row["high"])
+        if not self.pool:
+            return
+        cols = list(fields.keys())
+        try:
+            async with self.pool.acquire() as c:
+                await c.execute(
+                    f"""INSERT INTO session_ranges (session_date, {', '.join(cols)}, updated_at)
+                        VALUES ($1, {', '.join(f'${i+2}' for i in range(len(cols)))}, NOW())
+                        ON CONFLICT (session_date) DO UPDATE SET
+                        {', '.join(f'{k}=EXCLUDED.{k}' for k in cols)}, updated_at=NOW()""",
+                    session_date, *[fields[k] for k in cols],
+                )
+        except Exception as e:
+            print(f"⚠️ session_ranges write failed: {e}", flush=True)
+
+    async def _compute_auto(self, session_date: date):
+        """Massive minute bars first; Tradier (core-only) and Massive daily as fallbacks."""
+        low, high = await fetch_session_range(SYMBOL, MASSIVE_API_KEY, session_date)
+        if low is not None:
+            return low, high, "auto"
+        loop = asyncio.get_event_loop()
+        low, high = await loop.run_in_executor(None, fetch_session_range_tradier, SYMBOL, TRADIER_API_KEY, session_date)
+        if low is not None:
+            return low, high, "tradier_core_only"
+        low, high = await loop.run_in_executor(None, fetch_session_range_massive_daily, SYMBOL, MASSIVE_API_KEY, session_date)
+        if low is not None:
+            return low, high, "massive_daily"
+        return None, None, None
+
+    async def resolve(self, session_date: date):
+        """(low, high, source) for a session — stored row if present, else computed and stored."""
+        row = await self.get(session_date)
+        if row and row.get("low") is not None and row.get("high") is not None:
+            self.values[session_date] = (row["low"], row["high"])
+            return row["low"], row["high"], row.get("source")
+        low, high, src = await self._compute_auto(session_date)
+        if low is None:
+            return None, None, None
+        await self.upsert(session_date, low=low, high=high, source=src, auto_low=low, auto_high=high)
+        if src != "auto":
+            await send_discord(
+                f"⚠️ **Range fallback used for {session_date}** — source `{src}`"
+                + (" (core hours only — misses overnight/early/late extremes)" if src == "tradier_core_only" else "")
+                + f"\nL **{low:.2f}** / H **{high:.2f}** — check it on your /range page."
+            )
+        return low, high, src
+
+    async def apply_env_manual(self):
+        """Apply MANUAL_PREV_LOW/HIGH if dated with MANUAL_RANGE_DATE. Web-page overrides win."""
+        if MANUAL_PREV_LOW is None or MANUAL_PREV_HIGH is None:
+            return
+        if MANUAL_RANGE_DATE is None:
+            msg = ("⚠️ MANUAL_PREV_LOW/HIGH are set but MANUAL_RANGE_DATE is not — ignoring them. "
+                   "Set MANUAL_RANGE_DATE=YYYY-MM-DD (the session the numbers came from), or use the /range page.")
+            print(msg, flush=True)
+            await send_discord(msg)
+            return
+        row = await self.get(MANUAL_RANGE_DATE)
+        if row and row.get("source") == "manual":
+            print(f"ℹ️ Env manual range for {MANUAL_RANGE_DATE} skipped — web override already set", flush=True)
+            return
+        await self.upsert(MANUAL_RANGE_DATE, low=MANUAL_PREV_LOW, high=MANUAL_PREV_HIGH, source="manual_env")
+        print(f"📊 Env manual range applied for {MANUAL_RANGE_DATE}: low={MANUAL_PREV_LOW} high={MANUAL_PREV_HIGH}", flush=True)
+
+    async def propose_and_announce(self, session_date: date, tracked: dict | None):
+        row = await self.get(session_date) or {}
+        if row.get("proposed_at"):
+            return  # already proposed (e.g. bot restarted after 8:20)
+        auto_low, auto_high, src = await self._compute_auto(session_date)
+        t_low = t_high = None
+        if tracked and tracked.get("date") == session_date:
+            t_low, t_high = tracked.get("low"), tracked.get("high")
+
+        fields = {"auto_low": auto_low, "auto_high": auto_high,
+                  "tracked_low": t_low, "tracked_high": t_high,
+                  "proposed_at": datetime.now(ET)}
+        manual = row.get("source") in self.MANUAL_SOURCES
+        if not manual and auto_low is not None:
+            fields.update(low=auto_low, high=auto_high, source=src)
+        elif not manual and auto_low is None and t_low is not None:
+            fields.update(low=t_low, high=t_high, source="bot_tracked")
+        await self.upsert(session_date, **fields)
+        row = await self.get(session_date) or {}
+
+        nxt = next_trading_day(session_date)
+        lines = [f"📐 **Session range proposed — {session_date:%a %m/%d}** (9 PM–8 PM)"]
+        if auto_low is not None:
+            lines.append(f"Massive (`{src}`): L **{auto_low:.2f}** / H **{auto_high:.2f}**")
+        else:
+            lines.append("Massive: ❌ unavailable")
+        if t_low is not None:
+            lines.append(f"Bot-tracked: L **{t_low:.2f}** / H **{t_high:.2f}**")
+            if auto_low is not None and (abs(auto_low - t_low) > RANGE_DISAGREE_WARN or abs(auto_high - t_high) > RANGE_DISAGREE_WARN):
+                lines.append(f"⚠️ **Sources differ by more than ${RANGE_DISAGREE_WARN:.2f} — please check before 9 PM**")
+        if manual:
+            lines.append(f"✏️ Manual override already set (`{row.get('source')}`): L **{row['low']:.2f}** / H **{row['high']:.2f}** — keeping it")
+        if row.get("low") is not None:
+            lines.append(f"➡️ Goes live 9:00 PM for **{nxt:%a %m/%d}**: L **{row['low']:.2f}** / H **{row['high']:.2f}**")
+        else:
+            lines.append("❌ **No range available — set one on the /range page before 9 PM**")
+        lines.append("Override on your /range page any time before 9 PM.")
+        await send_discord("\n".join(lines))
+
+    async def lock_and_announce(self, session_date: date):
+        row = await self.get(session_date) or {}
+        if row.get("locked"):
+            return
+        low, high, src = await self.resolve(session_date)
+        await self.upsert(session_date, locked=True)
+        nxt = next_trading_day(session_date)
+        if low is None:
+            await send_discord(f"❌ **Range lock failed for {session_date}** — no range. Phantom detection will use the last known range.")
+            return
+        await send_discord(
+            f"🔒 **Range locked** — {session_date:%a %m/%d} session → previous range for **{nxt:%a %m/%d}**\n"
+            f"L **{low:.2f}** / H **{high:.2f}**  (`{src}`)"
+        )
+
+    async def set_manual(self, session_date: date, low: float, high: float):
+        old = await self.get(session_date) or {}
+        await self.upsert(session_date, low=low, high=high, source="manual")
+        was = f"L {old['low']:.2f} / H {old['high']:.2f} ({old.get('source')})" if old.get("low") is not None else "none"
+        live = " — **applied live now**" if session_date == self.active_session else ""
+        await send_discord(f"✏️ **Manual range set for {session_date:%a %m/%d}**: L **{low:.2f}** / H **{high:.2f}**{live}\nWas: {was}")
+
+    async def clear_manual(self, session_date: date):
+        row = await self.get(session_date) or {}
+        low, high = row.get("auto_low"), row.get("auto_high")
+        src = "auto"
+        if low is None:
+            low, high, src = await self._compute_auto(session_date)
+        if low is None:
+            return False
+        await self.upsert(session_date, low=low, high=high, source=src)
+        live = " — **applied live now**" if session_date == self.active_session else ""
+        await send_discord(f"↩️ **Range for {session_date:%a %m/%d} reverted to auto**: L **{low:.2f}** / H **{high:.2f}**{live}")
+        return True
+
+
+async def run_range_scheduler(range_mgr: "SessionRangeManager", shared: dict):
+    """8:20 PM propose, 9:00 PM lock, daily holiday refresh. Runs alongside the main loop."""
+    holidays_refreshed = None
+    print("🕐 Range scheduler started — propose 8:20 PM, lock 9:00 PM ET", flush=True)
+    while True:
+        try:
+            now = datetime.now(ET)
+            today, t = now.date(), now.time()
+            if holidays_refreshed != today:
+                await refresh_market_holidays()
+                holidays_refreshed = today
+            if is_trading_day(today):
+                if t >= RANGE_PROPOSE_TIME:
+                    await range_mgr.propose_and_announce(today, shared.get("tracked_range"))
+                if t >= RANGE_LOCK_TIME:
+                    await range_mgr.lock_and_announce(today)
+        except Exception as e:
+            print(f"⚠️ Range scheduler error: {e}", flush=True)
+        await asyncio.sleep(15)
+
+
+# ======================================================
+# RANGE OVERRIDE WEB PAGE
+# https://<railway-domain>/range?key=<RANGE_OVERRIDE_TOKEN>
+# Keep that link private — anyone with it can change the range.
+# ======================================================
+def _range_page(range_mgr, key, session_date, row, msg=""):
+    e = html_lib.escape
+    def fmt(v):
+        return f"{v:.2f}" if isinstance(v, (int, float)) else "—"
+    row = row or {}
+    live = range_mgr.values.get(range_mgr.active_session) if range_mgr.active_session else None
+    live_line = (f"Live now: <b>{range_mgr.active_session:%a %m/%d}</b> session → "
+                 f"L <b>{fmt(live[0])}</b> / H <b>{fmt(live[1])}</b>") if live else "Live now: —"
+    return f"""<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SPY range</title><style>
+body{{font-family:-apple-system,system-ui,sans-serif;max-width:420px;margin:24px auto;padding:0 16px;color:#111}}
+h1{{font-size:20px}} .card{{border:1px solid #ddd;border-radius:10px;padding:12px 14px;margin:12px 0}}
+label{{display:block;margin-top:10px;font-size:14px}} input{{width:100%;font-size:18px;padding:8px;box-sizing:border-box}}
+button{{font-size:17px;padding:10px;margin-top:14px;width:100%;border-radius:8px;border:0;background:#111;color:#fff}}
+button.sec{{background:#eee;color:#111}} .msg{{background:#eef7ee;padding:8px;border-radius:8px}} small{{color:#666}}
+</style></head><body>
+<h1>SPY session range</h1>
+{f'<p class="msg">{e(msg)}</p>' if msg else ''}
+<div class="card">{live_line}</div>
+<div class="card"><b>{session_date:%a %m/%d/%Y}</b> session (9 PM–8 PM)<br>
+Current: L <b>{fmt(row.get('low'))}</b> / H <b>{fmt(row.get('high'))}</b> <small>({e(str(row.get('source') or '—'))}{', locked' if row.get('locked') else ''})</small><br>
+<small>Massive: {fmt(row.get('auto_low'))} / {fmt(row.get('auto_high'))} · Bot-tracked: {fmt(row.get('tracked_low'))} / {fmt(row.get('tracked_high'))}</small></div>
+<form method="post" action="/range">
+<input type="hidden" name="key" value="{e(key)}">
+<label>Session date<input name="session_date" type="date" value="{session_date.isoformat()}"></label>
+<label>Swing low<input name="low" inputmode="decimal" value="{fmt(row.get('low')) if row.get('low') is not None else ''}"></label>
+<label>Swing high<input name="high" inputmode="decimal" value="{fmt(row.get('high')) if row.get('high') is not None else ''}"></label>
+<button name="action" value="set">Set manual range</button>
+<button class="sec" name="action" value="clear">Revert to auto</button>
+</form>
+<p><small>Changes to the live session apply immediately. Each change is posted to Discord.</small></p>
+</body></html>"""
+
+
+async def start_range_server(range_mgr: "SessionRangeManager"):
+    app = web.Application()
+
+    async def health(_request):
+        return web.Response(text="ok")
+
+    def authed(key: str) -> bool:
+        return bool(RANGE_OVERRIDE_TOKEN) and hmac.compare_digest(key or "", RANGE_OVERRIDE_TOKEN)
+
+    async def get_range(request):
+        key = request.query.get("key", "")
+        if not authed(key):
+            return web.Response(status=404, text="not found")
+        try:
+            sd = date.fromisoformat(request.query["date"]) if request.query.get("date") else last_completed_session()
+        except ValueError:
+            sd = last_completed_session()
+        row = await range_mgr.get(sd)
+        return web.Response(text=_range_page(range_mgr, key, sd, row, request.query.get("msg", "")),
+                            content_type="text/html")
+
+    async def post_range(request):
+        form = await request.post()
+        key = form.get("key", "")
+        if not authed(key):
+            return web.Response(status=404, text="not found")
+        try:
+            sd = date.fromisoformat(form.get("session_date", ""))
+        except ValueError:
+            sd = last_completed_session()
+        msg = ""
+        if not is_trading_day(sd) or sd > datetime.now(ET).date():
+            msg = f"{sd} isn't a past/current trading day — nothing changed."
+        elif form.get("action") == "clear":
+            ok = await range_mgr.clear_manual(sd)
+            msg = "Reverted to auto." if ok else "Couldn't fetch an auto range — nothing changed."
+        else:
+            low, high = to_float(form.get("low")), to_float(form.get("high"))
+            if low is None or high is None or not (0 < low < high):
+                msg = "Low and high must be numbers with low < high — nothing changed."
+            elif (high - low) / low > 0.10:
+                msg = "Range is wider than 10% — looks like a typo. Nothing changed."
+            else:
+                await range_mgr.set_manual(sd, low, high)
+                msg = f"Saved: L {low:.2f} / H {high:.2f}"
+        from urllib.parse import urlencode
+        raise web.HTTPSeeOther("/range?" + urlencode({"key": key, "date": sd.isoformat(), "msg": msg}))
+
+    app.router.add_get("/health", health)
+    if RANGE_OVERRIDE_TOKEN:
+        app.router.add_get("/range", get_range)
+        app.router.add_post("/range", post_range)
+    else:
+        print("⚠️ RANGE_OVERRIDE_TOKEN not set — /range override page disabled (env vars still work)", flush=True)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", HTTP_PORT).start()
+    print(f"🌐 Range override server listening on port {HTTP_PORT}", flush=True)
 
 
 async def run_qct_scheduler(qct_tracker, shared=None):
@@ -2256,8 +2673,8 @@ async def run_qct_scheduler(qct_tracker, shared=None):
         now_et = datetime.now(ET)
         today = now_et.date()
 
-        # Skip weekends — no market activity, no reports
-        if today.weekday() >= 5:  # 5=Saturday, 6=Sunday
+        # Skip weekends and full-day holidays — no reports
+        if not is_trading_day(today):
             await asyncio.sleep(30)
             continue
 
@@ -2333,23 +2750,24 @@ async def run_qct_scheduler(qct_tracker, shared=None):
 # MAIN
 # ======================================================
 async def run(shared=None):
-    # Check for manual override first
-    if MANUAL_PREV_LOW is not None and MANUAL_PREV_HIGH is not None:
-        prev_low = MANUAL_PREV_LOW
-        prev_high = MANUAL_PREV_HIGH
-        print(f"📊 Using MANUAL previous day range: low={prev_low}, high={prev_high}", flush=True)
-    else:
-        # Fetch previous day range from APIs
-        prev_low, prev_high = fetch_prev_day_range_tradier(SYMBOL, TRADIER_API_KEY)
-        
-        if prev_low is None or prev_high is None:
-            prev_low, prev_high = fetch_prev_day_range_massive(SYMBOL, MASSIVE_API_KEY)
-        
-        if prev_low is None or prev_high is None:
-            print("❌ FATAL: Could not fetch previous day range from any source", flush=True)
-            return
-        
-        print(f"📊 Using API previous day range: low={prev_low}, high={prev_high}", flush=True)
+    # ── Trade-date clock + previous range ───────────────────────────────────
+    await refresh_market_holidays()
+    range_mgr = SessionRangeManager()
+    await range_mgr.init()
+    await range_mgr.apply_env_manual()
+    if shared is not None:
+        shared["range_mgr"] = range_mgr
+    asyncio.create_task(start_range_server(range_mgr))
+
+    current_trade_date = trade_date_for(datetime.now(ET))
+    prev_session = prev_trading_day(current_trade_date)
+    prev_low, prev_high, prev_src = await range_mgr.resolve(prev_session)
+    if prev_low is None or prev_high is None:
+        print("❌ FATAL: Could not get previous session range from any source", flush=True)
+        return
+    range_mgr.active_session = prev_session
+    print(f"📊 Trade date {current_trade_date} — previous range ({prev_session}, {prev_src}): "
+          f"low={prev_low}, high={prev_high}", flush=True)
     
     # Connect to Postgres
     db = await init_postgres()
@@ -2410,7 +2828,7 @@ async def run(shared=None):
     # restart doesn't spend 100 trades rebuilding a range from scratch (which
     # would be missing all pre-market / earlier session activity).
     print("🔍 Fetching current session range before starting stream...", flush=True)
-    seed_low, seed_high = await fetch_today_range(SYMBOL, MASSIVE_API_KEY)
+    seed_low, seed_high = await fetch_session_range(SYMBOL, MASSIVE_API_KEY, current_trade_date)
     if seed_low is not None and seed_high is not None:
         today_low = seed_low
         today_high = seed_high
@@ -2418,6 +2836,12 @@ async def run(shared=None):
     else:
         print("⚠️ No session range available yet (pre-market or non-trading day) — will build from incoming trades", flush=True)
     # ────────────────────────────────────────────────────────────────────────
+
+    # Bot-tracked session range (real, phantom-filtered trades only; never overwritten by the poll).
+    # Compared against Massive in the 8:20 PM range post.
+    tracked = {"date": current_trade_date, "low": None, "high": None}
+    if shared is not None:
+        shared["tracked_range"] = tracked
 
     # Today's range API poll — corrects today_low/today_high every 5 minutes
     # against Massive's server-validated data, preventing phantom contamination
@@ -2491,10 +2915,51 @@ async def run(shared=None):
                         if LOG_ALL_TRADES:
                             print(f"TRADE {price} size={size} cond={conds} exch={exch}")
 
-                        # QCT volume tracking — record every trade (all sessions, all sizes)
-                        qct_tracker.record_trade(size, conds)
+                        trade_dt = datetime.fromtimestamp(sip_ts_raw/1000, tz=ET)
+                        tm = trade_dt.time()
+                        trade_td = trade_date_for(trade_dt)
+                        session = session_for(tm)
 
-                        tm = datetime.fromtimestamp(sip_ts_raw/1000, tz=ET).time()
+                        # ====================================================================
+                        # TRADE-DATE ROLLOVER (9 PM ET)
+                        # First trade of a new trade date: the session that just ended
+                        # becomes the previous range, today's range resets, warmup restarts.
+                        # Only rolls forward — a late-reported print from the old session
+                        # can't roll the date back.
+                        # ====================================================================
+                        if trade_td > current_trade_date:
+                            current_trade_date = trade_td
+                            new_prev_session = prev_trading_day(current_trade_date)
+                            n_low, n_high, n_src = await range_mgr.resolve(new_prev_session)
+                            if n_low is not None:
+                                prev_low, prev_high, prev_src = n_low, n_high, n_src
+                                prev_session = new_prev_session
+                                range_mgr.active_session = prev_session
+                            else:
+                                print(f"⚠️ No range for {new_prev_session} — keeping previous range {prev_low}/{prev_high}", flush=True)
+                            today_low = today_high = None
+                            premarket_low = premarket_high = None
+                            afterhours_low = afterhours_high = None
+                            tracked.update(date=current_trade_date, low=None, high=None)
+                            initial_trades_count = 0
+                            last_today_range_poll = time_module.time()  # nothing to poll yet; first poll in 5 min
+                            roll_msg = (
+                                f"🌙 **New trade date: {current_trade_date:%a %m/%d}** ({session} session open)\n"
+                                f"Previous range ({prev_session:%a %m/%d}, `{prev_src}`): "
+                                f"L **{prev_low:.2f}** / H **{prev_high:.2f}**\n"
+                                f"Today's range reset — phantom detection warming up ({INITIAL_TRADES_THRESHOLD} trades)."
+                            )
+                            print(roll_msg.replace("**", ""), flush=True)
+                            asyncio.create_task(send_discord(roll_msg))
+
+                        # Live override from the /range page (applies immediately)
+                        live = range_mgr.values.get(prev_session)
+                        if live and live != (prev_low, prev_high):
+                            prev_low, prev_high = live
+                            print(f"✏️ Previous range updated live: low={prev_low} high={prev_high}", flush=True)
+
+                        # QCT volume tracking — record every trade (all sessions, all sizes), by trade date
+                        qct_tracker.record_trade(size, conds, trade_td)
 
                         # ====================================================================
                         # END-OF-DAY SUMMARY GENERATION
@@ -2525,7 +2990,7 @@ async def run(shared=None):
                         now_poll = time_module.time()
                         if now_poll - last_today_range_poll >= TODAY_RANGE_POLL_INTERVAL:
                             last_today_range_poll = now_poll
-                            api_low, api_high = await fetch_today_range(SYMBOL, MASSIVE_API_KEY)
+                            api_low, api_high = await fetch_session_range(SYMBOL, MASSIVE_API_KEY, current_trade_date)
                             if api_low is not None and api_high is not None:
                                 # Always trust the API as the authoritative range.
                                 # This handles both directions:
@@ -2618,9 +3083,10 @@ async def run(shared=None):
                                 asyncio.create_task(send_discord_velocity_spike(spike_msg))  # duplicate to velocity spike channel (9:25 AM – 4:15 PM ET only)
 
                         # Update session-specific categories FIRST (needed for categorization)
-                        in_premarket = time(4, 0) <= tm < time(9, 30)
-                        in_rth = time(9, 30) <= tm < time(16, 0)
-                        in_afterhours = time(16, 0) <= tm <= time(20, 0)
+                        in_overnight = session == "overnight"
+                        in_premarket = session == "early"
+                        in_rth = session == "core"
+                        in_afterhours = session == "late"
                         
                         # Increment trade counter for initial range establishment
                         initial_trades_count += 1
@@ -2699,8 +3165,9 @@ async def run(shared=None):
                         # detection handles out-of-range prices during that window.
                         if (initial_trades_count >= INITIAL_TRADES_THRESHOLD and
                                 today_low is not None and today_high is not None and
-                                not in_premarket):
-                            # Range guard only applies during RTH and after-hours, not pre-market.
+                                not (in_premarket or in_overnight)):
+                            # Range guard only applies during RTH and after-hours, not pre-market or overnight.
+                            # Overnight is thin and gaps on news — same reasoning as pre-market.
                             # Pre-market can make large legitimate moves (e.g. gap-up/down on news)
                             # that would be wrongly blocked by the $0.25 intra-poll guard.
                             # The API poll already corrects the range every 5 min, so pre-market
@@ -2718,6 +3185,11 @@ async def run(shared=None):
                                 today_low = price
                             if today_high is None or price > today_high:
                                 today_high = price
+                            # Bot-tracked range (never overwritten by the API poll)
+                            if tracked["low"] is None or price < tracked["low"]:
+                                tracked["low"] = price
+                            if tracked["high"] is None or price > tracked["high"]:
+                                tracked["high"] = price
 
                             # Update session-specific ranges
                             if in_premarket:
@@ -2917,7 +3389,7 @@ async def run(shared=None):
                                 flush=True
                             )
                             qct_phantom_msg = (
-                                f"🟠 **{SYMBOL} Qualified Contingent Trade as Phantom Print Detected** ({now_str_qct})\n"
+                                f"🟠 **{SYMBOL} Qualified Contingent Trade as Phantom Print Detected**{' 🌙 Overnight' if in_overnight else ''} ({now_str_qct})\n"
                                 f"Price: **${price}**  |  Size: {size:,}  |  Exch: {exch}\n"
                                 f"Conditions: [41, 52, 53] — QCT / Contingent / TTE\n"
                                 f"Distance from current range: **${qct_distance:.2f}**\n"
@@ -2931,11 +3403,12 @@ async def run(shared=None):
                                 f"A new $SPY QCT PhantomSpot has recorded... @PSA\n"
                                 f"Price: ${price} | Size: {size:,}"
                             )
-                            asyncio.create_task(send_discord_phantomspot(ps_qct_msg))  # public PhantomSpot Discord
+                            if public_ok(session):
+                                asyncio.create_task(send_discord_phantomspot(ps_qct_msg))  # public PhantomSpot Discord
 
                             # Log to phantom tracker so it appears in EOD summary and CSV.
                             # Skip during the 4:00–4:05 AM overnight carryover flush window.
-                            if not (time(4, 0) <= tm < time(4, 5)):
+                            if not (OVERNIGHT_CARRYOVER_FILTER and time(4, 0) <= tm < time(4, 5)):
                                 qct_phantom_trade_data = {
                                     'price': price,
                                     'size': size,
@@ -2946,7 +3419,7 @@ async def run(shared=None):
                                     'trf_timestamp': trf_ts_raw,
                                     'trf_id': trf_id
                                 }
-                                qct_phantom_record = phantom_tracker.log_phantom_print(qct_phantom_trade_data, qct_distance)
+                                qct_phantom_record = phantom_tracker.log_phantom_print(qct_phantom_trade_data, qct_distance, session)
                                 asyncio.create_task(phantom_tracker.queue_for_alert(qct_phantom_record))
 
                         # ====================================================================
@@ -2983,7 +3456,7 @@ async def run(shared=None):
                                 flush=True
                             )
                             orqct_phantom_msg = (
-                                f"🟡 **{SYMBOL} Option-Related Qualified Contingent Trade as Phantom Print Detected** ({now_str_orqct})\n"
+                                f"🟡 **{SYMBOL} Option-Related Qualified Contingent Trade as Phantom Print Detected**{' 🌙 Overnight' if in_overnight else ''} ({now_str_orqct})\n"
                                 f"Price: **${price}**  |  Size: {size:,}  |  Exch: {exch}\n"
                                 f"Conditions: [{conds_label}] — Option-Related QCT\n"
                                 f"Distance from current range: **${orqct_distance:.2f}**\n"
@@ -2997,11 +3470,12 @@ async def run(shared=None):
                                 f"A new $SPY Option-Related QCT PhantomSpot has recorded... @PSA\n"
                                 f"Price: ${price} | Size: {size:,}"
                             )
-                            asyncio.create_task(send_discord_phantomspot(ps_orqct_msg))  # public PhantomSpot Discord
+                            if public_ok(session):
+                                asyncio.create_task(send_discord_phantomspot(ps_orqct_msg))  # public PhantomSpot Discord
 
                             # Log to phantom tracker so it appears in EOD summary and CSV.
                             # Skip during the 4:00–4:05 AM overnight carryover flush window.
-                            if not (time(4, 0) <= tm < time(4, 5)):
+                            if not (OVERNIGHT_CARRYOVER_FILTER and time(4, 0) <= tm < time(4, 5)):
                                 orqct_phantom_trade_data = {
                                     'price': price,
                                     'size': size,
@@ -3012,7 +3486,7 @@ async def run(shared=None):
                                     'trf_timestamp': trf_ts_raw,
                                     'trf_id': trf_id
                                 }
-                                orqct_phantom_record = phantom_tracker.log_phantom_print(orqct_phantom_trade_data, orqct_distance)
+                                orqct_phantom_record = phantom_tracker.log_phantom_print(orqct_phantom_trade_data, orqct_distance, session)
                                 asyncio.create_task(phantom_tracker.queue_for_alert(orqct_phantom_record))
 
                         # Phantom alert handling (is_phantom was already calculated earlier before range updates)
@@ -3028,7 +3502,7 @@ async def run(shared=None):
                             # overnight prices — they trigger phantom criteria but aren't
                             # actionable intraday prints. Alert with a different label and
                             # skip logging to the phantom tracker so the EOD summary stays clean.
-                            is_overnight_carryover = time(4, 0) <= tm < time(4, 5)
+                            is_overnight_carryover = OVERNIGHT_CARRYOVER_FILTER and time(4, 0) <= tm < time(4, 5)
 
                             if is_overnight_carryover:
                                 print(
@@ -3048,7 +3522,7 @@ async def run(shared=None):
                                     {'price': price, 'size': size, 'exchange': exch,
                                      'conditions': conds, 'sequence': sequence,
                                      'sip_timestamp': sip_ts_raw, 'trf_timestamp': trf_ts_raw,
-                                     'trf_id': trf_id, 'distance': distance,
+                                     'trf_id': trf_id, 'distance': distance, 'session': 'overnight',
                                      'time_est': datetime.fromtimestamp(sip_ts_raw/1000, tz=ET).strftime('%H:%M:%S.%f')[:-3],
                                      'timestamp_ms': sip_ts_raw, 'timestamp': datetime.fromtimestamp(sip_ts_raw/1000, tz=ET).isoformat()}
                                 ))
@@ -3056,7 +3530,7 @@ async def run(shared=None):
                                 # NOTE: Overnight carryover alerts are NOT duplicated to the phantom channel
                             else:
                                 print(
-                                    f"🚨🚨 PHANTOM PRINT {ts_str()} ${price} "
+                                    f"🚨🚨 PHANTOM PRINT [{session}] {ts_str()} ${price} "
                                     f"size={size} conds={conds} exch={exch} seq={sequence} "
                                     f"distance=${distance:.2f} from current range "
                                     f"prev=[{prev_low},{prev_high}] current=[{compare_low},{compare_high}]",
@@ -3074,7 +3548,7 @@ async def run(shared=None):
                                     'trf_timestamp': trf_ts_raw,
                                     'trf_id': trf_id
                                 }
-                                phantom_record = phantom_tracker.log_phantom_print(phantom_trade_data, distance)
+                                phantom_record = phantom_tracker.log_phantom_print(phantom_trade_data, distance, session)
 
                                 # BATCHED DISCORD ALERT — groups bursts into one message
                                 # (replaces per-print fire that caused thousands of pings at 8AM)
@@ -3175,7 +3649,14 @@ if __name__ == "__main__":
         await asyncio.gather(
             run(_shared),
             _run_scheduler_when_ready(_shared),
+            _run_range_scheduler_when_ready(_shared),
         )
+
+    async def _run_range_scheduler_when_ready(shared):
+        # Wait until run() has initialized the range manager
+        while "range_mgr" not in shared:
+            await asyncio.sleep(0.5)
+        await run_range_scheduler(shared["range_mgr"], shared)
 
     async def _run_scheduler_when_ready(shared):
         # Wait until run() has initialized qct_tracker
